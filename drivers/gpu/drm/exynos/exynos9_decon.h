@@ -15,7 +15,9 @@
 #ifndef _EXYNOS9_DECON_H_
 #define _EXYNOS9_DECON_H_
 
+#include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include <video/videomode.h>
@@ -139,6 +141,10 @@ struct decon_context {
 	int te_irq; /* panel hardware TE, drives vblank in command mode */
 	/* completes the vblank when a command-mode frame never starts */
 	struct timer_list vblank_timer;
+	/* command-mode frame still being scanned out */
+	spinlock_t frame_lock;
+	wait_queue_head_t frame_wq;
+	bool frame_inflight;
 
 	/* device ops */
 	const struct decon_cal_ops *cal_ops;
@@ -182,5 +188,12 @@ struct decon_cal_ops {
 };
 
 extern const struct decon_cal_ops zuma_decon_cal_ops;
+
+/*
+ * Block until the LCD DECON is not scanning out a command-mode frame.
+ * Returns immediately when that DECON is disabled or idle. The wait is
+ * bounded, so panel init and blanking cannot stall on a missing frame-done.
+ */
+void exynos9_decon_wait_frame_idle(struct drm_device *drm_dev);
 
 #endif /* _EXYNOS9_DECON_H_ */
