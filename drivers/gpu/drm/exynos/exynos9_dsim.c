@@ -37,6 +37,7 @@
 
 #include "exynos_drm_crtc.h"
 #include "exynos_drm_drv.h"
+#include "exynos9_decon.h"
 #include "regs-dsim-zuma.h"
 
 /* fallback refresh rate until the first mode_set (any sane value works) */
@@ -897,6 +898,18 @@ static ssize_t zuma_dsim_host_transfer(struct mipi_dsi_host *host,
 	ret = pm_runtime_resume_and_get(dsim->dev);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * te_cmd_allow is off, so a command written here leaves as soon as the
+	 * FIFO is filled. On a command-mode panel that can land in the middle
+	 * of a DECON pixel transfer and show up as a flash across the DSC
+	 * slices. Wait until that transfer has finished. The wait returns
+	 * immediately when DECON is idle or disabled, and it is bounded, so
+	 * panel init, blanking and unblanking cannot stall on a missing
+	 * frame-done.
+	 */
+	if (dsim->encoder.dev)
+		exynos9_decon_wait_frame_idle(dsim->encoder.dev);
 
 	/* long-packet payload first, packed little-endian 4 bytes per word */
 	pl = packet.payload;

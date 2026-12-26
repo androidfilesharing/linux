@@ -455,8 +455,16 @@ static const struct drm_panel_funcs komodo_panel_funcs = {
 static int komodo_bl_update_status(struct backlight_device *bl)
 {
 	struct komodo_panel *ctx = bl_get_data(bl);
-	u16 brightness = backlight_get_brightness(bl);
+	u16 brightness;
 
+	/*
+	 * The backlight core can call this while the panel is off. A brightness
+	 * write then races the disable sequence and has no visible effect.
+	 */
+	if (!ctx->panel.enabled)
+		return 0;
+
+	brightness = backlight_get_brightness(bl);
 	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
 }
 
