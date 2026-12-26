@@ -186,6 +186,12 @@
 			samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 			samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
 		};
+
+		cs35l41_2_irq: cs35l41-2-irq-pins {
+			samsung,pins = "gpa7-2";
+			samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+			samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		};
 	};
 
 &pinctrl_gpio_custom_alive {
@@ -286,6 +292,12 @@
 			     <GIC_SPI 66 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 67 IRQ_TYPE_LEVEL_HIGH 0>;
 	};
+
+	cs35l41_1_irq: cs35l41-1-irq-pins {
+		samsung,pins = "gpa5-5";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+	};
 };
 
 &pinctrl_gsacore0 {
@@ -365,6 +377,14 @@
 			samsung,pins = "gph0-0";
 			samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 			samsung,pin-drv = <GS101_PIN_DRV_10_MA>;
+			samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+		};
+
+		cs35l41_2_rst: cs35l41-2-rst-pins {
+			samsung,pins = "gph2-1";
+			samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
+			samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 			samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
 			samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 		};
@@ -918,6 +938,8 @@
 			samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 			samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 			samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+			samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 		};
 
 		spi3_cs_func: spi3-cs-func-pins {

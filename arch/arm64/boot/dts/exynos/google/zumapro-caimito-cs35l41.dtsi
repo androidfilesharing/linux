@@ -65,7 +65,7 @@
 		 * the amp hangs in reset (OTP boot never completes).
 		 */
 		pinctrl-names = "default";
-		pinctrl-0 = <&spi3_cs>;
+		pinctrl-0 = <&spi3_cs>, <&cs35l41_1_irq>;
 
 		interrupt-parent = <&gpa5>;
 		interrupts = <5 IRQ_TYPE_LEVEL_LOW>;
@@ -102,6 +102,9 @@
 		#sound-dai-cells = <1>;
 		sound-name-prefix = "R";
 		spi-max-frequency = <25000000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_2_rst>, <&cs35l41_2_irq>;
 
 		interrupt-parent = <&gpa7>;
 		interrupts = <2 IRQ_TYPE_LEVEL_LOW>;
