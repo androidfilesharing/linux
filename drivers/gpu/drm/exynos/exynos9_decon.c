@@ -13,6 +13,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/irq.h>
 #include <linux/iopoll.h>
@@ -1449,6 +1450,7 @@ static void decon_frame_complete(struct decon_context *ctx)
 
 	spin_lock_irqsave(&ctx->frame_lock, flags);
 	ctx->frame_inflight = false;
+	ctx->frame_started = false;
 	spin_unlock_irqrestore(&ctx->frame_lock, flags);
 	wake_up(&ctx->frame_wq);
 }
@@ -1466,12 +1468,18 @@ static void decon_wait_frame_idle(struct decon_context *ctx)
 				     ctx->idx);
 }
 
-void exynos9_decon_wait_frame_idle(struct drm_device *drm_dev)
+static void decon_set_te(struct decon_context *ctx, enum decon_set_trig trig)
+{
+	ctx->cal_ops->set_te(ctx, trig);
+	ctx->te_unmasked = trig == DECON_TRIG_UNMASK;
+}
+
+static struct decon_context *decon_lcd_ctx(struct drm_device *drm_dev)
 {
 	struct drm_crtc *crtc;
 
 	if (!drm_dev)
-		return;
+		return NULL;
 
 	drm_for_each_crtc(crtc, drm_dev) {
 		struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
@@ -1480,8 +1488,60 @@ void exynos9_decon_wait_frame_idle(struct drm_device *drm_dev)
 		    !exynos_crtc->ctx)
 			continue;
 
-		decon_wait_frame_idle(exynos_crtc->ctx);
+		return exynos_crtc->ctx;
 	}
+
+	return NULL;
+}
+
+bool exynos9_decon_dcs_lock(struct drm_device *drm_dev)
+{
+	struct decon_context *ctx = decon_lcd_ctx(drm_dev);
+
+	if (!ctx || !ctx->enabled || !decon_command_mode(ctx))
+		return false;
+
+	mutex_lock(&ctx->dcs_lock);
+	if (!ctx->enabled || !decon_command_mode(ctx)) {
+		mutex_unlock(&ctx->dcs_lock);
+		return false;
+	}
+
+	/*
+	 * Waiting for idle is not enough: the next TE can start a frame while
+	 * the DCS packet is still in the FIFO. Mask the trigger first, then
+	 * wait for a frame that has already started to finish.
+	 */
+	ctx->dcs_restore_te = ctx->te_unmasked;
+	decon_set_te(ctx, DECON_TRIG_MASK);
+	decon_wait_frame_idle(ctx);
+	if (!ctx->enabled) {
+		ctx->dcs_restore_te = false;
+		mutex_unlock(&ctx->dcs_lock);
+		return false;
+	}
+
+	return true;
+}
+
+void exynos9_decon_dcs_unlock(struct drm_device *drm_dev)
+{
+	struct decon_context *ctx = decon_lcd_ctx(drm_dev);
+
+	if (!ctx)
+		return;
+
+	/*
+	 * Re-arm only when a committed frame has not started yet. If that
+	 * frame already finished, one-shot mode has masked the trigger and
+	 * unmasking here would send the same frame again on the next TE.
+	 */
+	if (ctx->enabled && ctx->dcs_restore_te &&
+	    (!decon_oneshot ||
+	     (READ_ONCE(ctx->frame_inflight) && !READ_ONCE(ctx->frame_started))))
+		decon_set_te(ctx, DECON_TRIG_UNMASK);
+	ctx->dcs_restore_te = false;
+	mutex_unlock(&ctx->dcs_lock);
 }
 
 static void decon_atomic_begin(struct exynos_drm_crtc *crtc)
@@ -1493,8 +1553,9 @@ static void decon_atomic_begin(struct exynos_drm_crtc *crtc)
 	 * next latch must not happen until that frame has finished scanning the
 	 * previous buffer out.
 	 */
+	mutex_lock(&ctx->dcs_lock);
 	decon_wait_frame_idle(ctx);
-	ctx->cal_ops->set_te(ctx, DECON_TRIG_MASK);
+	decon_set_te(ctx, DECON_TRIG_MASK);
 }
 
 static enum decon_blend_mode to_decon_blend_mode(u16 drm_blend_mode)
@@ -1644,22 +1705,22 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
 
 		spin_lock_irqsave(&ctx->frame_lock, flags);
 		ctx->frame_inflight = true;
+		ctx->frame_started = false;
 		spin_unlock_irqrestore(&ctx->frame_lock, flags);
 	}
 
-	ctx->cal_ops->set_te(ctx, DECON_TRIG_UNMASK);
-
 	/*
-	 * A frame is now expected.  Arm the recovery timer before handing the
-	 * event over, so a vblank that never arrives cannot strand this commit.
-	 * Video mode needs this as much as command mode: its vblank is the
-	 * frame-done interrupt, and a DECON that emits no frame freezes every
-	 * later commit for 10 s apiece in wait_for_dependencies().
+	 * Arm the flip event before the trigger is released. A command-mode
+	 * frame can finish as soon as the next TE starts it, and the event has
+	 * to be waiting before that frame-done vblank.
 	 */
 	mod_timer(&ctx->vblank_timer,
 		  jiffies + msecs_to_jiffies(DECON_VBLANK_TIMEOUT_MS));
 
 	exynos_crtc_handle_event(crtc);
+
+	decon_set_te(ctx, DECON_TRIG_UNMASK);
+	mutex_unlock(&ctx->dcs_lock);
 }
 
 static void decon_config_print(struct decon_config *config)
@@ -1785,7 +1846,10 @@ static void decon_disable(struct exynos_drm_crtc *crtc)
 	 */
 	if (!ctx->enabled)
 		return;
+	mutex_lock(&ctx->dcs_lock);
 	ctx->enabled = false;
+	ctx->te_unmasked = false;
+	ctx->dcs_restore_te = false;
 	decon_frame_complete(ctx);
 
 	disable_irq(ctx->irq_fd);
@@ -1799,6 +1863,7 @@ static void decon_disable(struct exynos_drm_crtc *crtc)
 
 	pm_runtime_put_sync(ctx->dev);
 	pm_runtime_put_sync(priv->dma_dev);
+	mutex_unlock(&ctx->dcs_lock);
 }
 
 static irqreturn_t decon_te_irq_handler(int irq, void *dev_id)
@@ -1813,8 +1878,10 @@ static irqreturn_t decon_te_irq_handler(int irq, void *dev_id)
 	 * When no frame is in flight, TE remains the vblank tick so a no-op
 	 * commit or drm_wait_vblank() cannot stall.
 	 */
-	if (decon_command_mode(ctx) && READ_ONCE(ctx->frame_inflight))
+	if (decon_command_mode(ctx) && READ_ONCE(ctx->frame_inflight)) {
+		WRITE_ONCE(ctx->frame_started, true);
 		return IRQ_HANDLED;
+	}
 
 	timer_delete(&ctx->vblank_timer);
 
@@ -2027,7 +2094,7 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 	 * not been sent.
 	 */
 	if (decon_oneshot)
-		ctx->cal_ops->set_te(ctx, DECON_TRIG_MASK);
+		decon_set_te(ctx, DECON_TRIG_MASK);
 
 	return IRQ_HANDLED;
 }
@@ -2070,6 +2137,7 @@ static int decon_probe(struct platform_device *pdev)
 	timer_setup(&ctx->vblank_timer, decon_vblank_timeout, 0);
 	spin_lock_init(&ctx->frame_lock);
 	init_waitqueue_head(&ctx->frame_wq);
+	mutex_init(&ctx->dcs_lock);
 
 	ctx->irq_fd = platform_get_irq(pdev, 0);
 	irq_set_status_flags(ctx->irq_fd, IRQ_NOAUTOEN);

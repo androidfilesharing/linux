@@ -886,6 +886,7 @@ static ssize_t zuma_dsim_host_transfer(struct mipi_dsi_host *host,
 	size_t i;
 	u32 val, mask;
 	int ret;
+	bool dcs_locked = false;
 
 	if (!dsim->regs)
 		return -ENODEV;
@@ -901,15 +902,14 @@ static ssize_t zuma_dsim_host_transfer(struct mipi_dsi_host *host,
 
 	/*
 	 * te_cmd_allow is off, so a command written here leaves as soon as the
-	 * FIFO is filled. On a command-mode panel that can land in the middle
-	 * of a DECON pixel transfer and show up as a flash across the DSC
-	 * slices. Wait until that transfer has finished. The wait returns
-	 * immediately when DECON is idle or disabled, and it is bounded, so
-	 * panel init, blanking and unblanking cannot stall on a missing
-	 * frame-done.
+	 * FIFO is filled. Waiting for the previous frame to finish is not
+	 * enough: the next TE can start another transfer while this packet is
+	 * written. Hold the DECON trigger masked across the FIFO write. The
+	 * lock is a no-op when DECON is disabled, so panel init and blanking
+	 * cannot stall.
 	 */
 	if (dsim->encoder.dev)
-		exynos9_decon_wait_frame_idle(dsim->encoder.dev);
+		dcs_locked = exynos9_decon_dcs_lock(dsim->encoder.dev);
 
 	/* long-packet payload first, packed little-endian 4 bytes per word */
 	pl = packet.payload;
@@ -969,6 +969,8 @@ static ssize_t zuma_dsim_host_transfer(struct mipi_dsi_host *host,
 
 	ret = msg->tx_len;
 out:
+	if (dcs_locked)
+		exynos9_decon_dcs_unlock(dsim->encoder.dev);
 	pm_runtime_put_sync(dsim->dev);
 
 	return ret;
