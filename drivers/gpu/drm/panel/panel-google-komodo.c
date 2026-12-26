@@ -45,8 +45,6 @@ struct komodo_panel {
 	 */
 	struct drm_connector *connector;
 	struct gpio_desc *reset_gpio;
-	u16 last_brightness;
-	bool brightness_valid;
 };
 
 /*
@@ -245,7 +243,6 @@ static int komodo_panel_disable(struct drm_panel *panel)
 {
 	struct komodo_panel *ctx = to_komodo_panel(panel);
 
-	ctx->brightness_valid = false;
 	mipi_dsi_dcs_set_display_off(ctx->dsi);
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	return 0;
@@ -298,8 +295,7 @@ static int komodo_panel_enable(struct drm_panel *panel)
 	 */
 	km4_feat(dsi, MIPI_DCS_EXIT_SLEEP_MODE);
 	msleep(120);
-	/* SET_TEAR_ON takes a mode byte; 0x00 is V-blanking only. */
-	mipi_dsi_dcs_set_tear_on(dsi, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+	km4_feat(dsi, MIPI_DCS_SET_TEAR_ON);
 	km4_feat(dsi, 0x2A, 0x00, 0x00, xe >> 8, xe & 0xFF);	/* CASET */
 	km4_feat(dsi, 0x2B, 0x00, 0x00, ye >> 8, ye & 0xFF);	/* PASET */
 	km4_feat(dsi, 0xF0, 0x5A, 0x5A);			/* unlock */
@@ -460,7 +456,6 @@ static int komodo_bl_update_status(struct backlight_device *bl)
 {
 	struct komodo_panel *ctx = bl_get_data(bl);
 	u16 brightness;
-	int ret;
 
 	/*
 	 * The backlight core can call this while the panel is off. A brightness
@@ -470,22 +465,7 @@ static int komodo_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	brightness = backlight_get_brightness(bl);
-	/*
-	 * GNOME's inactivity fade writes the same level more than once. A
-	 * repeated 0x51 is another DCS transfer on the command-mode link, so
-	 * skip a level the panel already has. Brightness 0 is a real level:
-	 * the fade-to-blank path uses it while the panel is still enabled.
-	 */
-	if (ctx->brightness_valid && ctx->last_brightness == brightness)
-		return 0;
-
-	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
-	if (ret < 0)
-		return ret;
-
-	ctx->last_brightness = brightness;
-	ctx->brightness_valid = true;
-	return 0;
+	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
 }
 
 static const struct backlight_ops komodo_bl_ops = {

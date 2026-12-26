@@ -15,7 +15,6 @@
 #ifndef _EXYNOS9_DECON_H_
 #define _EXYNOS9_DECON_H_
 
-#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
@@ -146,11 +145,6 @@ struct decon_context {
 	spinlock_t frame_lock;
 	wait_queue_head_t frame_wq;
 	bool frame_inflight;
-	bool frame_started;
-	/* serializes command-mode commits against DCS host transfers */
-	struct mutex dcs_lock;
-	bool te_unmasked;
-	bool dcs_restore_te;
 
 	/* device ops */
 	const struct decon_cal_ops *cal_ops;
@@ -196,11 +190,10 @@ struct decon_cal_ops {
 extern const struct decon_cal_ops zuma_decon_cal_ops;
 
 /*
- * Hold the LCD DECON idle for a DCS transfer. Returns true when the caller
- * must call exynos9_decon_dcs_unlock(). Returns false immediately when the
- * DECON is disabled, so panel init and blanking cannot stall.
+ * Block until the LCD DECON is not scanning out a command-mode frame.
+ * Returns immediately when that DECON is disabled or idle. The wait is
+ * bounded, so panel init and blanking cannot stall on a missing frame-done.
  */
-bool exynos9_decon_dcs_lock(struct drm_device *drm_dev);
-void exynos9_decon_dcs_unlock(struct drm_device *drm_dev);
+void exynos9_decon_wait_frame_idle(struct drm_device *drm_dev);
 
 #endif /* _EXYNOS9_DECON_H_ */
