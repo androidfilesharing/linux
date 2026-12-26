@@ -1453,6 +1453,33 @@ static void decon_frame_complete(struct decon_context *ctx)
 	wake_up(&ctx->frame_wq);
 }
 
+/*
+ * Deliver a command-mode flip event after the frame has finished scanning
+ * out. TE remains the vblank clock, so this does not call
+ * drm_crtc_handle_vblank(). event_lock is not nested with frame_lock.
+ */
+static void decon_complete_pending_event(struct decon_context *ctx)
+{
+	struct drm_pending_vblank_event *event;
+	bool put_vblank;
+	unsigned long flags;
+
+	if (!ctx->crtc)
+		return;
+
+	spin_lock_irqsave(&ctx->drm_dev->event_lock, flags);
+	event = ctx->pending_event;
+	put_vblank = ctx->pending_vblank_ref;
+	ctx->pending_event = NULL;
+	ctx->pending_vblank_ref = false;
+	if (event)
+		drm_crtc_send_vblank_event(&ctx->crtc->base, event);
+	spin_unlock_irqrestore(&ctx->drm_dev->event_lock, flags);
+
+	if (event && put_vblank)
+		drm_crtc_vblank_put(&ctx->crtc->base);
+}
+
 static void decon_wait_frame_idle(struct decon_context *ctx)
 {
 	if (!ctx->enabled || !decon_command_mode(ctx))
@@ -1570,10 +1597,9 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
 
 /*
  * A command-mode frame is triggered by the panel's TE and finishes at
- * frame-done, which is the vblank for that frame (see decon_irq_handler).
- * A TE or frame-done that never arrives therefore strands the commit that
- * armed it: the vblank counter does not advance and the flip event queued by
- * exynos_crtc_handle_event() is never delivered.
+ * frame-done. TE is the vblank clock; frame-done only retires the flip
+ * event. A frame-done that never arrives therefore strands the commit that
+ * armed it: the flip event held in pending_event is never delivered.
  * drm_atomic_helper_wait_for_vblanks() warns after 100 ms, and the *next*
  * commit then blocks 10 s per object in
  * drm_atomic_helper_wait_for_dependencies(), so one lost TE freezes the display
@@ -1610,6 +1636,26 @@ static void decon_vblank_timeout(struct timer_list *t)
 			     ctx->cal_ops->win_update_req_get(ctx, ctx->win[0].idx),
 			     ctx->cal_ops->win_status(ctx, ctx->win[0].idx));
 
+	if (decon_command_mode(ctx)) {
+		/*
+		 * The frame-done handler may already have retired this frame.
+		 * Do not mask a trigger that the next flush has re-armed.
+		 */
+		if (!READ_ONCE(ctx->frame_inflight))
+			return;
+
+		/*
+		 * Mask before clearing frame_inflight so a flush woken by this
+		 * completion cannot have its trigger unmask overwritten.
+		 */
+		if (decon_oneshot)
+			ctx->cal_ops->set_te(ctx, DECON_TRIG_MASK);
+
+		decon_frame_complete(ctx);
+		decon_complete_pending_event(ctx);
+		return;
+	}
+
 	decon_frame_complete(ctx);
 	drm_crtc_handle_vblank(&ctx->crtc->base);
 }
@@ -1619,7 +1665,6 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
 	struct decon_context *ctx = crtc->ctx;
 	struct drm_plane *plane;
 
-	synchronize_irq(ctx->irq_fd);
 	decon_wait_frame_idle(ctx);
 
 	drm_for_each_plane_mask(plane, ctx->drm_dev, ctx->plane_mask) {
@@ -1640,26 +1685,49 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
 	ctx->cal_ops->update_req_global(ctx);
 
 	if (decon_command_mode(ctx)) {
+		struct drm_pending_vblank_event *event;
 		unsigned long flags;
 
 		spin_lock_irqsave(&ctx->frame_lock, flags);
 		ctx->frame_inflight = true;
 		spin_unlock_irqrestore(&ctx->frame_lock, flags);
+
+		/*
+		 * Take the flip event before arming the trigger. Frame-done
+		 * can arrive as soon as the trigger is unmasked, and it must
+		 * find the event already queued.
+		 */
+		spin_lock_irqsave(&ctx->drm_dev->event_lock, flags);
+		event = crtc->base.state->event;
+		if (event) {
+			crtc->base.state->event = NULL;
+			ctx->pending_event = event;
+		}
+		spin_unlock_irqrestore(&ctx->drm_dev->event_lock, flags);
+
+		if (event) {
+			bool got = drm_crtc_vblank_get(&crtc->base) == 0;
+
+			spin_lock_irqsave(&ctx->drm_dev->event_lock, flags);
+			ctx->pending_vblank_ref = got;
+			spin_unlock_irqrestore(&ctx->drm_dev->event_lock, flags);
+		}
 	}
 
 	ctx->cal_ops->set_te(ctx, DECON_TRIG_UNMASK);
 
 	/*
 	 * A frame is now expected.  Arm the recovery timer before handing the
-	 * event over, so a vblank that never arrives cannot strand this commit.
-	 * Video mode needs this as much as command mode: its vblank is the
-	 * frame-done interrupt, and a DECON that emits no frame freezes every
-	 * later commit for 10 s apiece in wait_for_dependencies().
+	 * event over, so a frame-done that never arrives cannot strand this
+	 * commit. Video mode needs this as much as command mode: its vblank is
+	 * the frame-done interrupt, and a DECON that emits no frame freezes
+	 * every later commit for 10 s apiece in wait_for_dependencies().
 	 */
 	mod_timer(&ctx->vblank_timer,
 		  jiffies + msecs_to_jiffies(DECON_VBLANK_TIMEOUT_MS));
 
-	exynos_crtc_handle_event(crtc);
+	if (!decon_command_mode(ctx))
+		exynos_crtc_handle_event(crtc);
 }
 
 static void decon_config_print(struct decon_config *config)
@@ -1790,6 +1858,7 @@ static void decon_disable(struct exynos_drm_crtc *crtc)
 
 	disable_irq(ctx->irq_fd);
 	timer_delete_sync(&ctx->vblank_timer);
+	decon_complete_pending_event(ctx);
 
 	/*
 	 * The next enable quiesces with a per-frame off, which retires at a frame
@@ -1806,17 +1875,12 @@ static irqreturn_t decon_te_irq_handler(int irq, void *dev_id)
 	struct decon_context *ctx = dev_id;
 
 	/*
-	 * A triggered frame starts on this edge and finishes at frame-done.
-	 * Completing the flip here would release the buffer while DECON is
-	 * still reading it. Leave the recovery timer armed until frame-done.
-	 *
-	 * When no frame is in flight, TE remains the vblank tick so a no-op
-	 * commit or drm_wait_vblank() cannot stall.
+	 * Command mode uses TE as the only vblank clock, including while a
+	 * frame is in flight. The recovery timer guards frame-done, so TE
+	 * must not delete it. The flip event is delivered at frame-done.
 	 */
-	if (decon_command_mode(ctx) && READ_ONCE(ctx->frame_inflight))
-		return IRQ_HANDLED;
-
-	timer_delete(&ctx->vblank_timer);
+	if (!decon_command_mode(ctx))
+		timer_delete(&ctx->vblank_timer);
 
 	if (ctx->crtc)
 		drm_crtc_handle_vblank(&ctx->crtc->base);
@@ -1993,8 +2057,8 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 
 	/*
 	 * In video mode there is no panel TE, so frame-done is the vblank.
-	 * In command mode a triggered frame completes at frame-done; TE
-	 * supplies vblank ticks only when no frame is in flight.
+	 * In command mode TE is the vblank clock. Frame-done only retires
+	 * the flip event, after the scanout has finished reading the buffer.
 	 */
 	if (ctx->config.mode.op_mode == DECON_VIDEO_MODE) {
 		timer_delete(&ctx->vblank_timer);
@@ -2002,32 +2066,25 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 
-	/*
-	 * Command mode: the frame has finished scanning out. Complete the
-	 * vblank here so the flip event is delivered only after DECON has
-	 * stopped reading the buffer. TE still supplies vblank ticks when no
-	 * frame is in flight, so a no-op wait cannot stall.
-	 */
 	if (READ_ONCE(ctx->frame_inflight)) {
+		/*
+		 * Disarm the trigger before clearing frame_inflight. Otherwise
+		 * decon_atomic_flush() can wake, unmask the trigger for the next
+		 * frame, and then this handler masks that new frame.
+		 *
+		 * The panel holds the image in its own GRAM, and re-sending it
+		 * every TE keeps the DSI link at full rate on a static screen
+		 * and denies the DDIC the gap in host traffic that its frame
+		 * insertion waits for. decon_atomic_flush() re-arms the trigger
+		 * when there is a new frame.
+		 */
+		if (decon_oneshot)
+			ctx->cal_ops->set_te(ctx, DECON_TRIG_MASK);
+
 		timer_delete(&ctx->vblank_timer);
 		decon_frame_complete(ctx);
-		if (ctx->crtc)
-			drm_crtc_handle_vblank(&ctx->crtc->base);
+		decon_complete_pending_event(ctx);
 	}
-
-	/*
-	 * The frame is out.  Disarm the trigger so the next TE does not send it
-	 * again: the panel holds the image in its own GRAM, and re-sending it
-	 * every TE keeps the DSI link at full rate on a static screen and denies
-	 * the DDIC the gap in host traffic that its frame insertion waits for.
-	 * decon_atomic_flush() re-arms the trigger when there is a new frame.
-	 *
-	 * decon_atomic_flush() waits for this frame-done before arming the
-	 * trigger again, so a late frame-done cannot mask a frame that has
-	 * not been sent.
-	 */
-	if (decon_oneshot)
-		ctx->cal_ops->set_te(ctx, DECON_TRIG_MASK);
 
 	return IRQ_HANDLED;
 }

@@ -26,6 +26,7 @@
 
 struct device;
 struct drm_device;
+struct drm_pending_vblank_event;
 struct clk;
 struct platform_device;
 struct decon_win;
@@ -145,6 +146,9 @@ struct decon_context {
 	spinlock_t frame_lock;
 	wait_queue_head_t frame_wq;
 	bool frame_inflight;
+	/* command-mode flip event, delivered at frame-done */
+	struct drm_pending_vblank_event *pending_event;
+	bool pending_vblank_ref;
 
 	/* device ops */
 	const struct decon_cal_ops *cal_ops;
